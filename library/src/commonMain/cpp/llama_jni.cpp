@@ -10,6 +10,7 @@
 #include <cctype>    // tolower, isalpha, isdigit
 #include <cstdio>    // snprintf
 #include <cstdlib>   // malloc, free
+#include <cmath>     // sqrt
 #include <string_view>
 #include <vector>
 
@@ -26,6 +27,10 @@
 static struct llama_model   *emb_model   = nullptr;
 static struct llama_context *emb_ctx     = nullptr;
 static int                   emb_dim     = 0;
+
+// Reranker (ISS-11B: cross-encoder e.g. mmarco-mMiniLMv2-L12-H384-v1)
+static struct llama_model   *rerank_model = nullptr;
+static struct llama_context *rerank_ctx   = nullptr;
 
 // Text generation
 static struct llama_model   *gen_model   = nullptr;
@@ -394,18 +399,146 @@ Java_com_llamatik_library_platform_LlamaBridge_embed(JNIEnv *env, jobject, jstri
     if (!e) { LOGE("embed: embeddings null"); llama_batch_free(batch); return nullptr; }
 
     const int dim = llama_model_n_embd(emb_model);
+    // ISS-01: Normalize to unit length (L2) so Android embeddings match Desktop
+    // (`sallar-llm-sidecar/src/engine.rs`) and Webapp (`ortPodWorker.ts`) cosine space.
+    std::vector<float> normed(dim);
+    double sum_sq = 0.0;
+    for (int i = 0; i < dim; ++i) {
+        sum_sq += (double) e[i] * (double) e[i];
+    }
+    const double inv_norm = (sum_sq > 0.0) ? (1.0 / std::sqrt(sum_sq)) : 1.0;
+    for (int i = 0; i < dim; ++i) {
+        normed[i] = (float) ((double) e[i] * inv_norm);
+    }
     jfloatArray result = env->NewFloatArray(dim);
     if (!result) { llama_batch_free(batch); return nullptr; }
-    env->SetFloatArrayRegion(result, 0, dim, e);
+    env->SetFloatArrayRegion(result, 0, dim, normed.data());
     llama_batch_free(batch);
     return result;
 }
 
+// ===================================================================================
+//                         RERANKING (CROSS-ENCODER, ISS-11B)
+// ===================================================================================
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_llamatik_library_platform_LlamaBridge_initRerankModel(JNIEnv *env, jobject, jstring modelPath) {
+    const char *path = env->GetStringUTFChars(modelPath, nullptr);
+    LOGI("initRerankModel: %s", path ? path : "(null)");
+
+    if (!g_backend_inited) {
+        llama_backend_init();
+        g_backend_inited = true;
+    }
+    if (rerank_ctx)   { llama_free(rerank_ctx); rerank_ctx = nullptr; }
+    if (rerank_model) { llama_model_free(rerank_model); rerank_model = nullptr; }
+
+    llama_model_params mparams = llama_model_default_params();
+    rerank_model = llama_model_load_from_file(path, mparams);
+    env->ReleaseStringUTFChars(modelPath, path);
+    if (!rerank_model) { LOGE("rerank model load failed"); return JNI_FALSE; }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.embeddings   = true;
+    cparams.pooling_type = LLAMA_POOLING_TYPE_RANK;
+    cparams.n_ctx        = 512;
+    cparams.n_batch      = 512;
+    cparams.n_ubatch     = 512;
+    rerank_ctx = llama_init_from_model(rerank_model, cparams);
+    if (!rerank_ctx) {
+        llama_model_free(rerank_model);
+        rerank_model = nullptr;
+        LOGE("rerank context init failed");
+        return JNI_FALSE;
+    }
+    LOGI("Rerank context ready (n_ctx=%d)", (int) llama_n_ctx(rerank_ctx));
+    return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jfloatArray JNICALL
+Java_com_llamatik_library_platform_LlamaBridge_rerank(
+        JNIEnv *env, jobject, jstring queryJ, jobjectArray docsJ) {
+    if (!rerank_ctx || !rerank_model || !queryJ || !docsJ) {
+        LOGE("rerank: ctx/model/args null");
+        return nullptr;
+    }
+    const char *queryStr = env->GetStringUTFChars(queryJ, nullptr);
+    if (!queryStr) return nullptr;
+
+    const llama_vocab *vocab = llama_model_get_vocab(rerank_model);
+    const int max_ctx = (int) llama_n_ctx(rerank_ctx);
+    std::vector<llama_token> q_tokens(256);
+    int n_q = tokenize_with_retry(vocab, queryStr, q_tokens, /*add_bos*/ true, /*parse_special*/ false);
+    env->ReleaseStringUTFChars(queryJ, queryStr);
+    if (n_q <= 0) { LOGE("rerank: query tokenize failed"); return nullptr; }
+    q_tokens.resize(n_q);
+
+    const llama_token sep = llama_vocab_sep(vocab);
+    const llama_token eos = llama_vocab_eos(vocab);
+    const jsize n_docs = env->GetArrayLength(docsJ);
+    std::vector<float> scores(n_docs, 0.0f);
+
+    for (jsize idx = 0; idx < n_docs; ++idx) {
+        auto docObj = (jstring) env->GetObjectArrayElement(docsJ, idx);
+        if (!docObj) return nullptr;
+        const char *docStr = env->GetStringUTFChars(docObj, nullptr);
+        std::vector<llama_token> d_tokens(512);
+        int n_d = docStr ? tokenize_with_retry(vocab, docStr, d_tokens, /*add_bos*/ false, /*parse_special*/ false) : 0;
+        if (docStr) env->ReleaseStringUTFChars(docObj, docStr);
+        env->DeleteLocalRef(docObj);
+        if (n_d < 0) return nullptr;
+        d_tokens.resize(n_d);
+
+        // Build [BOS] query [SEP] doc [EOS] fitting within max_ctx
+        std::vector<llama_token> seq;
+        seq.reserve(std::min(max_ctx, n_q + n_d + 2));
+        for (int i = 0; i < n_q && (int) seq.size() < max_ctx - 2; ++i) seq.push_back(q_tokens[i]);
+        if (sep != LLAMA_TOKEN_NULL && (int) seq.size() < max_ctx - 1) seq.push_back(sep);
+        const int doc_budget = max_ctx - (int) seq.size() - (eos != LLAMA_TOKEN_NULL ? 1 : 0);
+        for (int i = 0; i < n_d && i < doc_budget; ++i) seq.push_back(d_tokens[i]);
+        if (eos != LLAMA_TOKEN_NULL && (int) seq.size() < max_ctx) seq.push_back(eos);
+
+        llama_memory_clear(llama_get_memory(rerank_ctx), false);
+        llama_batch batch = llama_batch_init((int) seq.size(), 0, 1);
+        batch.n_tokens = (int) seq.size();
+        for (int i = 0; i < batch.n_tokens; ++i) {
+            batch.token[i]     = seq[i];
+            batch.pos[i]       = i;
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i]    = true;
+        }
+        const int rc = llama_decode(rerank_ctx, batch);
+        llama_batch_free(batch);
+        if (rc != 0) {
+            LOGE("rerank: llama_decode failed on doc %d", (int) idx);
+            return nullptr;
+        }
+        const float *sc = llama_get_embeddings_seq(rerank_ctx, 0);
+        if (!sc) {
+            LOGE("rerank: null score on doc %d", (int) idx);
+            return nullptr;
+        }
+        scores[idx] = sc[0];
+    }
+
+    jfloatArray out = env->NewFloatArray(n_docs);
+    if (!out) return nullptr;
+    env->SetFloatArrayRegion(out, 0, n_docs, scores.data());
+    return out;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_llamatik_library_platform_LlamaBridge_shutdown(JNIEnv *, jobject) {
-if (emb_ctx)   llama_free(emb_ctx);
-if (emb_model) llama_model_free(emb_model);
+if (emb_ctx)      llama_free(emb_ctx);
+if (emb_model)    llama_model_free(emb_model);
 emb_ctx = nullptr; emb_model = nullptr;
+
+if (rerank_ctx)   llama_free(rerank_ctx);
+if (rerank_model) llama_model_free(rerank_model);
+rerank_ctx = nullptr; rerank_model = nullptr;
 
 if (gen_ctx)   llama_free(gen_ctx);
 if (gen_model) llama_model_free(gen_model);

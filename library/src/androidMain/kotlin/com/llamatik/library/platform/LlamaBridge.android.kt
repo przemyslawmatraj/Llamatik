@@ -13,6 +13,10 @@ actual object LlamaBridge {
     actual external fun initModel(modelPath: String): Boolean
     actual external fun embed(input: String): FloatArray
 
+    // ISS-11B: Cross-encoder reranker (e.g. mmarco-mMiniLMv2-L12-H384-v1)
+    external fun initRerankModel(modelPath: String): Boolean
+    external fun rerank(query: String, documents: Array<String>): FloatArray?
+
     @Composable
     actual fun getModelPath(modelFileName: String): String {
         val context = LocalContext.current
